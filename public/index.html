@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Parroty — Gamified English Learning</title>
+  <meta name="description" content="Parroty is a cheerful, installable offline-first English learning app with 42 curated lessons, endless practice units, Grammar Detective, Word Memory Garden, Stories, and Speak &amp; Correct.">
+  <meta name="theme-color" content="#00897b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Parroty">
+  <meta name="mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=5">
+  <link rel="apple-touch-icon" href="./icon.svg?v=5">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div class="boot-screen">
+      <img src="./icon.svg?v=5" alt="Parroty mascot" class="boot-logo" width="88" height="88">
+      <div class="boot-title">Parroty</div>
+      <div class="boot-sub">Loading your English adventure...</div>
+    </div>
+  </div>
+
+  <div id="modal-root" aria-live="polite"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+
+  <noscript>
+    <div style="max-width:480px;margin:48px auto;padding:24px;font-family:system-ui,sans-serif;text-align:center;background:#fff;border-radius:20px;box-shadow:0 8px 24px rgba(0,0,0,.08);">
+      <h1 style="margin:0 0 12px;color:#4a1edb;">Parroty</h1>
+      <p style="margin:0;color:#444;">Please enable JavaScript to use interactive lessons, Word Memory Garden, Stories, and progress saving.</p>
+    </div>
+  </noscript>
+
+  <script src="./data.js"></script>
+  <script src="./app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function () {
+          /* Offline caching unavailable in this browsing mode */
+        });
+      });
+    }
+  </script>
+</body>
+</html>
