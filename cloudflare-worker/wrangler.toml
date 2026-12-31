@@ -4,11 +4,18 @@ compatibility_date = "2026-01-01"
 
 [vars]
 # Replace with your exact GitHub Pages origin (NO trailing slash, NO path):
-ALLOWED_ORIGINS = "https://YOUR_USERNAME.github.io"
-# Optional: paste your Google OAuth 2.0 Web Client ID to require Google Sign-In on /api/chat:
-GOOGLE_CLIENT_ID = ""
-# Optional model override (default is gemini-2.5-flash):
-GEMINI_MODEL = "gemini-2.5-flash"
+ALLOWED_ORIGINS = "https://jass9090.github.io"
+# Optional: set GOOGLE_CLIENT_ID in Cloudflare Dashboard (Variables & Secrets) to enable Google Sign-In + Cloud Sync:
+# GOOGLE_CLIENT_ID = ""
+# Optional model override (default is gemini-flash-lite-latest):
+GEMINI_MODEL = "gemini-flash-lite-latest"
+
+# Optional Cloudflare KV binding for Cloud Progress Sync & Global Rank Leaderboard:
+# Create a KV namespace in Cloudflare Dashboard -> Storage & Databases -> KV
+# Then bind it to this Worker with variable name: PARROTY_KV
+# [[kv_namespaces]]
+# binding = "PARROTY_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
 
 # DO NOT put GEMINI_API_KEY in this file!
 # Store it safely as a Cloudflare Secret:

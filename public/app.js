@@ -86,6 +86,7 @@
         speechRate: 0.9,
         theme: 'light',
         workerUrl: '',
+        googleClientId: '',
         completedMissionIds: [],
         completedStoryIds: [],
         unlockedBadgeIds: []
@@ -122,11 +123,15 @@
   }
 
   let state = loadState();
-  function saveState() {
+  let cloudSyncTimer = null;
+  function saveState(skipCloud) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_) {
       /* Ignore storage quota errors cleanly */
+    }
+    if (!skipCloud && typeof scheduleCloudSync === 'function') {
+      scheduleCloudSync();
     }
   }
 
@@ -154,11 +159,28 @@
     coachTopicId: 'daily_chat',
     coachMessages: [],
     coachSending: false,
+    coachAutoSpeak: false,
+    coachVoiceCall: false,
+    coachListening: false,
+    coachSpeaking: false,
+    coachInterim: '',
+    coachVoiceError: '',
+    coachSpeakingMsgIdx: -1,
     googleIdToken: '', // strictly in-memory only, never persisted to localStorage
     googleUser: null,  // { name, email, picture }
     gsiReady: false,
     gsiLoading: false,
     workerTestStatus: '',
+    cloudSyncStatus: 'idle', // 'idle' | 'syncing' | 'synced' | 'error'
+    cloudSyncMessage: '',
+    cloudLastSyncAt: 0,
+    cloudRank: null,
+    leaderboardLoading: false,
+    leaderboardError: '',
+    leaderboardEntries: [],
+    leaderboardTotal: 0,
+    leaderboardMyRank: null,
+    leaderboardReady: true,
     gardenTab: 'due', // 'due' | 'all' | 'bank'
     gardenReveal: false,
     activeStory: null,
@@ -190,7 +212,236 @@
 
   function getGoogleClientId() {
     const cfg = window.PARROTY_CONFIG || {};
-    return String(cfg.googleClientId || '').trim();
+    return String(state.profile.googleClientId || cfg.googleClientId || '').trim();
+  }
+
+  function getRankTier(xp) {
+    const val = Number(xp) || 0;
+    if (val >= 3000) return { id: 'legend', label: 'Legend', icon: '👑', minXp: 3000, nextXp: 3000 };
+    if (val >= 1500) return { id: 'diamond', label: 'Diamond', icon: '💎', minXp: 1500, nextXp: 3000 };
+    if (val >= 700) return { id: 'gold', label: 'Gold', icon: '🥇', minXp: 700, nextXp: 1500 };
+    if (val >= 300) return { id: 'silver', label: 'Silver', icon: '🥈', minXp: 300, nextXp: 700 };
+    if (val >= 100) return { id: 'bronze', label: 'Bronze', icon: '🥉', minXp: 100, nextXp: 300 };
+    return { id: 'seed', label: 'Seed', icon: '🥚', minXp: 0, nextXp: 100 };
+  }
+
+  function buildCloudPayload() {
+    const pCopy = Object.assign({}, state.profile);
+    delete pCopy.workerUrl;
+    delete pCopy.googleClientId;
+    return {
+      profile: pCopy,
+      lessonProgress: state.lessonProgress || {},
+      garden: Array.isArray(state.garden) ? state.garden.slice(0, 200) : [],
+      mistakes: [],
+      endlessSessionCount: state.endlessSessionCount || 1,
+      endlessUnitCount: state.endlessUnitCount || 1
+    };
+  }
+
+  function unionStrings(a, b) {
+    const set = {};
+    const out = [];
+    (Array.isArray(a) ? a : []).concat(Array.isArray(b) ? b : []).forEach(function (v) {
+      if (typeof v === 'string' && v && !set[v]) {
+        set[v] = true;
+        out.push(v);
+      }
+    });
+    return out;
+  }
+
+  function mergeCloudAndLocal(localS, remoteS) {
+    const base = defaultState();
+    const lp = localS.profile || {};
+    const rp = remoteS.profile || {};
+    const remoteNewer = (rp.xp || 0) >= (lp.xp || 0);
+    const mergedHistory = Object.assign({}, lp.dailyXpHistory || {});
+    Object.keys(rp.dailyXpHistory || {}).forEach(function (d) {
+      mergedHistory[d] = Math.max(mergedHistory[d] || 0, rp.dailyXpHistory[d] || 0);
+    });
+    const mergedLessons = Object.assign({}, localS.lessonProgress || {});
+    Object.keys(remoteS.lessonProgress || {}).forEach(function (lid) {
+      const a = mergedLessons[lid];
+      const b = remoteS.lessonProgress[lid];
+      if (!a) {
+        mergedLessons[lid] = b;
+      } else {
+        mergedLessons[lid] = {
+          completed: Boolean(a.completed || b.completed),
+          bestScore: Math.max(a.bestScore || 0, b.bestScore || 0),
+          attempts: Math.max(a.attempts || 0, b.attempts || 0)
+        };
+      }
+    });
+    const gardenMap = {};
+    (Array.isArray(localS.garden) ? localS.garden : []).concat(Array.isArray(remoteS.garden) ? remoteS.garden : []).forEach(function (item) {
+      if (!item || !item.word) return;
+      const key = String(item.word).toLowerCase();
+      if (!gardenMap[key] || (item.reviews || 0) > (gardenMap[key].reviews || 0)) {
+        gardenMap[key] = item;
+      }
+    });
+    const mergedProfile = Object.assign({}, base.profile, remoteNewer ? rp : lp, {
+      workerUrl: lp.workerUrl || '',
+      googleClientId: lp.googleClientId || '',
+      displayName: (remoteNewer ? rp.displayName : lp.displayName) || lp.displayName || rp.displayName || 'Learner',
+      xp: Math.max(lp.xp || 0, rp.xp || 0),
+      streakDays: Math.max(lp.streakDays || 0, rp.streakDays || 0),
+      lastPracticeDate: (lp.lastPracticeDate || '') >= (rp.lastPracticeDate || '') ? (lp.lastPracticeDate || '') : (rp.lastPracticeDate || ''),
+      todayXp: Math.max(lp.todayXp || 0, rp.todayXp || 0),
+      dailyXpHistory: mergedHistory,
+      lessonsCompletedCount: Math.max(lp.lessonsCompletedCount || 0, rp.lessonsCompletedCount || 0),
+      speakingSessionsCount: Math.max(lp.speakingSessionsCount || 0, rp.speakingSessionsCount || 0),
+      speakingAccuracySum: Math.max(lp.speakingAccuracySum || 0, rp.speakingAccuracySum || 0),
+      vocabScore: Math.max(lp.vocabScore || 0, rp.vocabScore || 0),
+      grammarScore: Math.max(lp.grammarScore || 0, rp.grammarScore || 0),
+      listeningScore: Math.max(lp.listeningScore || 0, rp.listeningScore || 0),
+      speakingScore: Math.max(lp.speakingScore || 0, rp.speakingScore || 0),
+      readingScore: Math.max(lp.readingScore || 0, rp.readingScore || 0),
+      writingScore: Math.max(lp.writingScore || 0, rp.writingScore || 0),
+      completedMissionIds: unionStrings(lp.completedMissionIds, rp.completedMissionIds),
+      completedStoryIds: unionStrings(lp.completedStoryIds, rp.completedStoryIds),
+      unlockedBadgeIds: unionStrings(lp.unlockedBadgeIds, rp.unlockedBadgeIds)
+    });
+    return {
+      profile: mergedProfile,
+      lessonProgress: mergedLessons,
+      garden: Object.keys(gardenMap).map(function (k) { return gardenMap[k]; }),
+      mistakes: Array.isArray(localS.mistakes) ? localS.mistakes : [],
+      endlessSessionCount: Math.max(localS.endlessSessionCount || 1, remoteS.endlessSessionCount || 1),
+      endlessUnitCount: Math.max(localS.endlessUnitCount || 1, remoteS.endlessUnitCount || 1)
+    };
+  }
+
+  function scheduleCloudSync() {
+    if (!ui.googleIdToken || !getActiveWorkerUrl() || !navigator.onLine) return;
+    if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+    cloudSyncTimer = setTimeout(function () {
+      cloudSyncTimer = null;
+      pushCloudProgress(false);
+    }, 3000);
+  }
+
+  function pushCloudProgress(manual) {
+    const workerUrl = getActiveWorkerUrl();
+    if (!workerUrl || !ui.googleIdToken || !navigator.onLine) {
+      if (manual) toast('Sign in with Google & connect Worker URL to sync.');
+      return;
+    }
+    ui.cloudSyncStatus = 'syncing';
+    ui.cloudSyncMessage = 'Saving to cloud...';
+    if (manual) render();
+    fetch(workerUrl + '/api/progress', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + ui.googleIdToken
+      },
+      body: JSON.stringify({ state: buildCloudPayload() })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+    }).then(function (res) {
+      if (!res.ok) {
+        if (res.status === 401) { ui.googleIdToken = ''; ui.googleUser = null; }
+        ui.cloudSyncStatus = 'error';
+        ui.cloudSyncMessage = res.d && res.d.error ? res.d.error : 'Cloud sync failed.';
+        if (res.status === 503) ui.leaderboardReady = false;
+        if (manual) toast(ui.cloudSyncMessage);
+      } else {
+        ui.cloudSyncStatus = 'synced';
+        ui.cloudLastSyncAt = res.d.updatedAt || Date.now();
+        ui.cloudRank = res.d.myRank || null;
+        ui.leaderboardTotal = res.d.totalUsers || ui.leaderboardTotal;
+        ui.leaderboardMyRank = res.d.myRank || ui.leaderboardMyRank;
+        ui.leaderboardReady = true;
+        ui.cloudSyncMessage = 'Saved to cloud' + (ui.cloudRank ? ' · Rank #' + ui.cloudRank.rank : '');
+        if (manual) {
+          toast('Progress synced to cloud!');
+          fetchLeaderboard();
+        }
+      }
+      if (ui.route === 'progress' || ui.route === 'profile' || ui.route === 'home') render();
+    }).catch(function () {
+      ui.cloudSyncStatus = 'error';
+      ui.cloudSyncMessage = 'Offline — saved safely on this device.';
+      if (manual) toast(ui.cloudSyncMessage);
+      if (ui.route === 'progress' || ui.route === 'profile') render();
+    });
+  }
+
+  function pullCloudProgress() {
+    const workerUrl = getActiveWorkerUrl();
+    if (!workerUrl || !ui.googleIdToken || !navigator.onLine) return;
+    ui.cloudSyncStatus = 'syncing';
+    ui.cloudSyncMessage = 'Checking cloud backup...';
+    render();
+    fetch(workerUrl + '/api/progress', {
+      method: 'GET',
+      headers: { 'Authorization': 'Bearer ' + ui.googleIdToken }
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+    }).then(function (res) {
+      if (!res.ok) {
+        if (res.status === 401) { ui.googleIdToken = ''; ui.googleUser = null; }
+        ui.cloudSyncStatus = 'error';
+        ui.cloudSyncMessage = res.d && res.d.error ? res.d.error : 'Could not load cloud progress.';
+        if (res.status === 503) ui.leaderboardReady = false;
+        render();
+        return;
+      }
+      ui.leaderboardReady = true;
+      if (res.d && res.d.state) {
+        state = mergeCloudAndLocal(state, res.d.state);
+        saveState(true);
+        applyTheme();
+      }
+      ui.cloudRank = res.d.myRank || null;
+      ui.leaderboardTotal = res.d.totalUsers || ui.leaderboardTotal;
+      ui.leaderboardMyRank = res.d.myRank || null;
+      pushCloudProgress(false);
+      fetchLeaderboard();
+    }).catch(function () {
+      ui.cloudSyncStatus = 'error';
+      ui.cloudSyncMessage = 'Could not reach cloud right now.';
+      render();
+    });
+  }
+
+  function fetchLeaderboard() {
+    const workerUrl = getActiveWorkerUrl();
+    if (!workerUrl || !navigator.onLine) {
+      ui.leaderboardLoading = false;
+      ui.leaderboardError = '';
+      return;
+    }
+    ui.leaderboardLoading = true;
+    ui.leaderboardError = '';
+    const headers = {};
+    if (ui.googleIdToken) headers['Authorization'] = 'Bearer ' + ui.googleIdToken;
+    fetch(workerUrl + '/api/leaderboard', { method: 'GET', headers: headers })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+      })
+      .then(function (res) {
+        ui.leaderboardLoading = false;
+        if (!res.ok) {
+          if (res.status === 503) ui.leaderboardReady = false;
+          ui.leaderboardError = res.d && res.d.error ? res.d.error : 'Could not load rankings.';
+        } else {
+          ui.leaderboardReady = true;
+          ui.leaderboardEntries = Array.isArray(res.d.entries) ? res.d.entries : [];
+          ui.leaderboardTotal = res.d.totalUsers || ui.leaderboardEntries.length;
+          ui.leaderboardMyRank = res.d.myRank || ui.leaderboardMyRank;
+          if (res.d.myRank) ui.cloudRank = res.d.myRank;
+        }
+        if (ui.route === 'progress' || ui.route === 'profile') render();
+      })
+      .catch(function () {
+        ui.leaderboardLoading = false;
+        ui.leaderboardError = 'Could not load rankings right now.';
+        if (ui.route === 'progress') render();
+      });
   }
 
   function decodeGooglePayload(jwt) {
@@ -220,18 +471,7 @@
   function ensureGoogleSignIn(onReady) {
     const cid = getGoogleClientId();
     if (!cid) return;
-    if (ui.gsiReady && window.google && window.google.accounts && window.google.accounts.id) {
-      if (onReady) onReady();
-      return;
-    }
-    if (ui.gsiLoading) return;
-    ui.gsiLoading = true;
-    const s = document.createElement('script');
-    s.src = 'https://accounts.google.com/gsi/client';
-    s.async = true;
-    s.defer = true;
-    s.onload = function () {
-      ui.gsiLoading = false;
+    function initGsi() {
       try {
         window.google.accounts.id.initialize({
           client_id: cid,
@@ -247,10 +487,11 @@
               };
               if (!state.profile.displayName || state.profile.displayName === 'Learner') {
                 state.profile.displayName = ui.googleUser.name.split(' ')[0];
-                saveState();
+                saveState(true);
               }
             }
             toast('Signed in with Google!');
+            pullCloudProgress();
             render();
           }
         });
@@ -260,6 +501,24 @@
       } catch (_) {
         ui.gsiReady = false;
       }
+    }
+    if (window.google && window.google.accounts && window.google.accounts.id) {
+      if (ui.gsiReady) {
+        if (onReady) onReady();
+      } else {
+        initGsi();
+      }
+      return;
+    }
+    if (ui.gsiLoading) return;
+    ui.gsiLoading = true;
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.defer = true;
+    s.onload = function () {
+      ui.gsiLoading = false;
+      initGsi();
     };
     s.onerror = function () {
       ui.gsiLoading = false;
@@ -269,8 +528,13 @@
   }
 
   function signOutGoogle() {
+    if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
     ui.googleIdToken = '';
     ui.googleUser = null;
+    ui.cloudSyncStatus = 'idle';
+    ui.cloudSyncMessage = '';
+    ui.cloudRank = null;
+    ui.leaderboardMyRank = null;
     try {
       if (window.google && window.google.accounts && window.google.accounts.id) {
         window.google.accounts.id.disableAutoSelect();
@@ -344,6 +608,90 @@
     } catch (_) {}
   }
 
+  let coachRec = null;
+
+  function cleanTextForSpeech(text) {
+    return String(text || '')
+      .replace(/\(Offline Coach Tip\)/gi, '')
+      .replace(/^⚠️[^\n]*\n*/gm, '')
+      .replace(/[*_`#>~]+/g, ' ')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function pickEnglishVoice() {
+    try {
+      const voices = window.speechSynthesis.getVoices() || [];
+      return (
+        voices.find(function (v) { return v.lang === 'en-US' && /google|natural|samantha|aria/i.test(v.name); }) ||
+        voices.find(function (v) { return v.lang === 'en-US'; }) ||
+        voices.find(function (v) { return /^en[-_]/i.test(v.lang); }) ||
+        null
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function stopCoachVoice(keepCallState) {
+    if (coachRec) {
+      try { coachRec.onend = null; coachRec.onerror = null; coachRec.onresult = null; coachRec.stop(); } catch (_) {}
+      coachRec = null;
+    }
+    try {
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    } catch (_) {}
+    ui.coachListening = false;
+    ui.coachSpeaking = false;
+    ui.coachInterim = '';
+    ui.coachSpeakingMsgIdx = -1;
+    if (!keepCallState) {
+      ui.coachVoiceCall = false;
+    }
+  }
+
+  function speakCoachReply(text, msgIdx, onDone) {
+    if (!('speechSynthesis' in window)) {
+      ui.coachSpeaking = false;
+      ui.coachSpeakingMsgIdx = -1;
+      if (onDone) onDone();
+      return;
+    }
+    const clean = cleanTextForSpeech(text);
+    if (!clean) {
+      if (onDone) onDone();
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = 'en-US';
+      const chosen = pickEnglishVoice();
+      if (chosen) u.voice = chosen;
+      u.rate = state.profile.speechRate || 0.95;
+      ui.coachSpeaking = true;
+      ui.coachSpeakingMsgIdx = typeof msgIdx === 'number' ? msgIdx : -1;
+      let finished = false;
+      const finish = function () {
+        if (finished) return;
+        finished = true;
+        ui.coachSpeaking = false;
+        ui.coachSpeakingMsgIdx = -1;
+        if (ui.route === 'coach') render();
+        if (onDone) onDone();
+      };
+      u.onend = finish;
+      u.onerror = finish;
+      window.speechSynthesis.speak(u);
+      if (ui.route === 'coach') render();
+    } catch (_) {
+      ui.coachSpeaking = false;
+      ui.coachSpeakingMsgIdx = -1;
+      if (onDone) onDone();
+    }
+  }
+
   function speakText(text, rateOverride) {
     if (!('speechSynthesis' in window)) {
       toast('Audio playback is not supported on this browser.');
@@ -353,6 +701,8 @@
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(String(text));
       u.lang = 'en-US';
+      const chosen = pickEnglishVoice();
+      if (chosen) u.voice = chosen;
       u.rate = rateOverride || state.profile.speechRate || 0.9;
       window.speechSynthesis.speak(u);
     } catch (_) {
@@ -555,9 +905,15 @@
 
   // --- Navigation ---
   function navigate(route) {
+    if (ui.route === 'coach' && route !== 'coach') {
+      stopCoachVoice(false);
+    }
     ui.route = route;
     if (route === 'coach' && ui.coachMessages.length === 0) {
       resetCoachTopic(ui.coachTopicId);
+    }
+    if (route === 'progress' && getActiveWorkerUrl() && navigator.onLine) {
+      fetchLeaderboard();
     }
     window.scrollTo(0, 0);
     render();
@@ -587,7 +943,9 @@
   }
 
   function resetCoachTopic(topicId) {
+    stopCoachVoice(false);
     ui.coachTopicId = topicId;
+    ui.coachVoiceError = '';
     const topic = D.COACH_TOPICS.find(function (t) { return t.id === topicId; }) || D.COACH_TOPICS[0];
     const lang = D.getLanguage(state.profile.supportLanguage);
     ui.coachMessages = [
@@ -1418,7 +1776,7 @@
     ]);
   }
 
-  // --- Screen 6: Parroty Coach (Live Cloudflare Worker AI or Honest Offline Mode) ---
+  // --- Screen 6: Parroty Coach (Live Cloudflare Worker AI + Voice Conversation + Offline Mode) ---
   function renderCoach() {
     const lang = D.getLanguage(state.profile.supportLanguage);
     const topic = D.COACH_TOPICS.find(function (t) { return t.id === ui.coachTopicId; }) || D.COACH_TOPICS[0];
@@ -1426,6 +1784,7 @@
     const googleCid = getGoogleClientId();
     const useLiveAi = Boolean(workerUrl) && navigator.onLine;
     const needsSignIn = useLiveAi && Boolean(googleCid) && !ui.googleIdToken;
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 
     function scrollCoachBottom() {
       setTimeout(function () {
@@ -1434,31 +1793,168 @@
       }, 20);
     }
 
-    function sendMsg(raw) {
+    function afterTutorReply(replyText, msgIdx, shouldSpeak) {
+      if (shouldSpeak && ('speechSynthesis' in window)) {
+        speakCoachReply(replyText, msgIdx, function () {
+          if (ui.coachVoiceCall && ui.route === 'coach' && !ui.coachSending && !needsSignIn) {
+            setTimeout(function () {
+              if (ui.coachVoiceCall && ui.route === 'coach' && !ui.coachListening && !ui.coachSending && !ui.coachSpeaking) {
+                startVoiceInput(true);
+              }
+            }, 350);
+          }
+        });
+      }
+    }
+
+    function startVoiceInput(fromCallLoop) {
+      if (!SpeechRec) {
+        ui.coachVoiceError = 'Voice input needs Chrome or Edge on HTTPS.';
+        ui.coachVoiceCall = false;
+        render();
+        return;
+      }
+      if (ui.coachSending) return;
+      if (ui.coachListening && !fromCallLoop) {
+        stopCoachVoice(ui.coachVoiceCall);
+        render();
+        return;
+      }
+      stopCoachVoice(true);
+      ui.coachVoiceError = '';
+      ui.coachInterim = '';
+      let finalTranscript = '';
+
+      try {
+        const rec = new SpeechRec();
+        coachRec = rec;
+        rec.lang = 'en-US';
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        rec.continuous = false;
+
+        rec.onstart = function () {
+          ui.coachListening = true;
+          render();
+        };
+
+        rec.onresult = function (e) {
+          let interim = '';
+          for (let i = e.resultIndex; i < e.results.length; i += 1) {
+            const res = e.results[i];
+            if (!res || !res[0]) continue;
+            if (res.isFinal) {
+              finalTranscript += res[0].transcript + ' ';
+            } else {
+              interim += res[0].transcript;
+            }
+          }
+          ui.coachInterim = (finalTranscript + interim).trim();
+          const cap = document.getElementById('coach-voice-caption');
+          if (cap) cap.textContent = ui.coachInterim || 'Listening... speak in English';
+        };
+
+        rec.onerror = function (e) {
+          const err = e && e.error ? String(e.error) : '';
+          coachRec = null;
+          ui.coachListening = false;
+          ui.coachInterim = '';
+          if (err === 'not-allowed' || err === 'service-not-allowed') {
+            ui.coachVoiceCall = false;
+            ui.coachVoiceError = 'Mic permission blocked — allow microphone in Chrome site settings.';
+          } else if (err === 'no-speech') {
+            ui.coachVoiceError = ui.coachVoiceCall ? 'Did not hear you — tap Speak Again to continue.' : 'No speech detected. Tap mic and try again.';
+            ui.coachVoiceCall = false;
+          } else if (err !== 'aborted') {
+            ui.coachVoiceError = 'Voice input stopped. Tap mic to try again.';
+            ui.coachVoiceCall = false;
+          }
+          render();
+        };
+
+        rec.onend = function () {
+          coachRec = null;
+          ui.coachListening = false;
+          const spoken = (finalTranscript || ui.coachInterim || '').trim();
+          ui.coachInterim = '';
+          if (spoken) {
+            sendMsg(spoken, true);
+          } else {
+            render();
+          }
+        };
+
+        rec.start();
+      } catch (_) {
+        coachRec = null;
+        ui.coachListening = false;
+        ui.coachVoiceCall = false;
+        ui.coachVoiceError = 'Could not start microphone right now.';
+        render();
+      }
+    }
+
+    function toggleVoiceCall() {
+      if (ui.coachVoiceCall) {
+        stopCoachVoice(false);
+        ui.coachVoiceError = '';
+        render();
+        return;
+      }
+      if (!SpeechRec) {
+        ui.coachVoiceError = 'Voice Call needs Chrome or Edge on HTTPS. You can still tap 🔊 on replies.';
+        render();
+        return;
+      }
+      if (needsSignIn) {
+        ui.coachVoiceError = 'Please sign in with Google first to start live voice call.';
+        render();
+        return;
+      }
+      ui.coachVoiceCall = true;
+      ui.coachAutoSpeak = true;
+      ui.coachVoiceError = '';
+      startVoiceInput(true);
+    }
+
+    function buildCleanHistory() {
+      const prior = ui.coachMessages
+        .slice(0, -1)
+        .filter(function (m) { return !m.isError; })
+        .slice(-8)
+        .map(function (m) { return { role: m.sender === 'user' ? 'user' : 'assistant', text: String(m.text).slice(0, 600) }; });
+      while (prior.length > 0 && prior[0].role !== 'user') {
+        prior.shift();
+      }
+      return prior;
+    }
+
+    function sendMsg(raw, fromVoice) {
       const text = String(raw || '').trim();
       if (!text || ui.coachSending) return;
+      ui.coachVoiceError = '';
+      const speakThisReply = Boolean(fromVoice || ui.coachAutoSpeak || ui.coachVoiceCall);
       ui.coachMessages.push({ sender: 'user', text: text });
 
       if (!useLiveAi) {
         const reply = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
         ui.coachMessages.push({ sender: 'tutor', text: reply });
-        awardXp(5, 'writing', null);
+        const idx = ui.coachMessages.length - 1;
+        awardXp(fromVoice ? 8 : 5, fromVoice ? 'speaking' : 'writing', null);
         render();
         scrollCoachBottom();
+        afterTutorReply(reply, idx, speakThisReply);
         return;
       }
 
       if (needsSignIn) {
-        ui.coachMessages.push({ sender: 'tutor', text: 'Please sign in with Google below to unlock the live AI tutor, or turn off Worker URL in Settings for offline rule-based practice.' });
+        ui.coachMessages.push({ sender: 'tutor', text: 'Please sign in with Google below to unlock the live AI tutor, or turn off Worker URL in Settings for offline rule-based practice.', isError: true });
         render();
         scrollCoachBottom();
         return;
       }
 
-      const history = ui.coachMessages
-        .slice(0, -1)
-        .slice(-8)
-        .map(function (m) { return { role: m.sender === 'user' ? 'user' : 'assistant', text: String(m.text).slice(0, 600) }; });
+      const history = buildCleanHistory();
 
       ui.coachSending = true;
       render();
@@ -1477,6 +1973,7 @@
           topic: ui.coachTopicId,
           level: state.profile.level,
           supportLanguage: state.profile.supportLanguage,
+          voiceMode: Boolean(ui.coachVoiceCall || fromVoice),
           history: history
         })
       }).then(function (resp) {
@@ -1488,21 +1985,38 @@
             }
             const errMsg = data && typeof data.error === 'string' ? data.error : 'AI tutor is unreachable right now.';
             const fallback = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
-            ui.coachMessages.push({ sender: 'tutor', text: '⚠️ ' + errMsg + '\n\n(Offline Coach Tip)\n' + fallback });
+            ui.coachMessages.push({ sender: 'tutor', text: '⚠️ ' + errMsg + '\n\n(Offline Coach Tip)\n' + fallback, isError: true });
+            return { reply: fallback, idx: ui.coachMessages.length - 1, isError: true };
           } else {
             ui.coachMessages.push({ sender: 'tutor', text: data.reply });
-            awardXp(8, 'writing', null);
+            awardXp(fromVoice ? 10 : 8, fromVoice ? 'speaking' : 'writing', null);
+            return { reply: data.reply, idx: ui.coachMessages.length - 1, isError: false };
           }
         });
       }).catch(function () {
         const fallback = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
-        ui.coachMessages.push({ sender: 'tutor', text: '⚠️ Could not reach your Cloudflare Worker.\n\n(Offline Coach Tip)\n' + fallback });
-      }).finally(function () {
+        ui.coachMessages.push({ sender: 'tutor', text: '⚠️ Could not reach your Cloudflare Worker.\n\n(Offline Coach Tip)\n' + fallback, isError: true });
+        return { reply: fallback, idx: ui.coachMessages.length - 1, isError: true };
+      }).then(function (outcome) {
         ui.coachSending = false;
         render();
         scrollCoachBottom();
+        if (outcome && !outcome.isError) {
+          afterTutorReply(outcome.reply, outcome.idx, speakThisReply);
+        } else if (outcome && outcome.isError && ui.coachVoiceCall) {
+          ui.coachVoiceCall = false;
+          render();
+        }
       });
     }
+
+    const voiceStatusLabel = ui.coachListening
+      ? '🎙 Listening... speak in English'
+      : ui.coachSending
+      ? '🧠 Parroty is thinking...'
+      : ui.coachSpeaking
+      ? '🔊 Parroty is speaking...'
+      : '📞 Voice Call active';
 
     return h('div', { class: 'card-stack' }, [
       h('header', { class: 'page-header' }, [
@@ -1525,21 +2039,80 @@
         }, t.title);
       })),
       h('section', { class: 'card' }, [
-        h('div', { class: 'chat-box' }, ui.coachMessages.map(function (m) {
-          return h('div', { class: 'chat-msg ' + m.sender }, m.text);
+        h('div', { class: 'coach-voice-toolbar' }, [
+          h('button', {
+            class: 'btn ' + (ui.coachVoiceCall ? 'btn-danger' : 'btn-primary') + ' coach-call-btn',
+            type: 'button',
+            onClick: toggleVoiceCall
+          }, ui.coachVoiceCall ? '⏹ End Voice Call' : '📞 Voice Call'),
+          h('button', {
+            class: 'filter-chip' + (ui.coachAutoSpeak ? ' active' : ''),
+            type: 'button',
+            onClick: function () {
+              ui.coachAutoSpeak = !ui.coachAutoSpeak;
+              if (!ui.coachAutoSpeak && ui.coachSpeaking) stopCoachVoice(ui.coachVoiceCall);
+              render();
+            },
+            'aria-pressed': String(ui.coachAutoSpeak)
+          }, ui.coachAutoSpeak ? '🔊 Auto-Speak ON' : '🔇 Auto-Speak OFF')
+        ]),
+        (ui.coachVoiceCall || ui.coachListening || ui.coachSpeaking) ? h('div', { class: 'coach-voice-banner' + (ui.coachListening ? ' listening' : ui.coachSpeaking ? ' speaking' : '') }, [
+          h('div', { class: 'coach-voice-dot' }),
+          h('div', { class: 'coach-voice-info' }, [
+            h('div', { class: 'text-xs fw-900' }, voiceStatusLabel),
+            h('div', { class: 'text-xs text-muted', id: 'coach-voice-caption' }, ui.coachInterim || (ui.coachListening ? 'Speak naturally — sends automatically when you pause.' : ui.coachSpeaking ? 'Tap Stop to interrupt.' : 'Preparing microphone...'))
+          ]),
+          h('button', {
+            class: 'btn btn-soft coach-stop-btn',
+            type: 'button',
+            onClick: function () { stopCoachVoice(false); render(); }
+          }, 'Stop')
+        ]) : null,
+        ui.coachVoiceError ? h('div', { class: 'coach-voice-error text-xs' }, ui.coachVoiceError) : null,
+        h('div', { class: 'chat-box' }, ui.coachMessages.map(function (m, idx) {
+          if (m.sender === 'tutor') {
+            const isThisSpeaking = ui.coachSpeaking && ui.coachSpeakingMsgIdx === idx;
+            return h('div', { class: 'chat-msg tutor' }, [
+              h('div', { class: 'chat-msg-text' }, m.text),
+              h('div', { class: 'chat-msg-actions' }, [
+                h('button', {
+                  class: 'chat-speak-btn' + (isThisSpeaking ? ' active' : ''),
+                  type: 'button',
+                  'aria-label': isThisSpeaking ? 'Stop speaking' : 'Listen to reply',
+                  onClick: function () {
+                    if (isThisSpeaking) {
+                      stopCoachVoice(ui.coachVoiceCall);
+                      render();
+                    } else {
+                      speakCoachReply(m.text, idx);
+                    }
+                  }
+                }, isThisSpeaking ? '⏹ Stop' : '🔊 Listen')
+              ])
+            ]);
+          }
+          return h('div', { class: 'chat-msg user' }, m.text);
         }).concat(ui.coachSending ? [h('div', { class: 'chat-msg tutor', style: { opacity: '0.75' } }, 'Thinking...')] : [])),
         h('div', { class: 'chip-row mt-12' }, topic.replies.map(function (qr) {
-          return h('button', { class: 'filter-chip', disabled: ui.coachSending, onClick: function () { sendMsg(qr); } }, qr);
+          return h('button', { class: 'filter-chip', disabled: ui.coachSending, onClick: function () { sendMsg(qr, false); } }, qr);
         })),
         h('form', {
           class: 'chat-composer',
           onSubmit: function (e) {
             e.preventDefault();
             const inp = e.target.querySelector('input');
-            if (inp) { sendMsg(inp.value); inp.value = ''; }
+            if (inp) { sendMsg(inp.value, false); inp.value = ''; }
           }
         }, [
-          h('input', { class: 'input', type: 'text', placeholder: lang.input, disabled: ui.coachSending, 'aria-label': 'Practice message' }),
+          h('input', { class: 'input', type: 'text', placeholder: ui.coachListening ? 'Listening...' : lang.input, disabled: ui.coachSending, 'aria-label': 'Practice message' }),
+          h('button', {
+            class: 'chat-mic-btn' + (ui.coachListening ? ' recording' : ''),
+            type: 'button',
+            disabled: ui.coachSending,
+            'aria-label': ui.coachListening ? 'Stop listening' : 'Speak your message',
+            title: SpeechRec ? 'Speak in English' : 'Voice input unavailable in this browser',
+            onClick: function () { startVoiceInput(false); }
+          }, ui.coachListening ? '⏹' : '🎤'),
           h('button', { class: 'btn btn-primary', type: 'submit', disabled: ui.coachSending }, ui.coachSending ? '...' : 'Send')
         ])
       ])
@@ -1772,6 +2345,14 @@
       days.push({ label: d.toLocaleDateString(undefined, { weekday: 'narrow' }), val: val });
     }
 
+    const tier = getRankTier(p.xp);
+    const tierSpan = Math.max(1, tier.nextXp - tier.minXp);
+    const tierPct = tier.id === 'legend' ? 100 : Math.min(100, Math.round(((p.xp - tier.minXp) / tierSpan) * 100));
+    const myRankNum = ui.leaderboardMyRank ? ui.leaderboardMyRank.rank : (ui.cloudRank ? ui.cloudRank.rank : null);
+    const myPubId = ui.leaderboardMyRank ? ui.leaderboardMyRank.id : (ui.cloudRank ? ui.cloudRank.id : '');
+    const workerUrl = getActiveWorkerUrl();
+    const googleCid = getGoogleClientId();
+
     return h('div', { class: 'card-stack' }, [
       h('header', { class: 'page-header' }, [
         h('div', { class: 'page-header-top' }, [
@@ -1788,6 +2369,64 @@
           h('h2', { style: { margin: 0, fontWeight: 900 } }, 'Confidence Score'),
           h('p', { class: 'text-sm text-muted mt-8', style: { marginBottom: 0 } }, conf >= 60 ? 'Your English foundation is shining!' : 'Complete lessons, speaking checks & stories to lift all 6 skills.')
         ])
+      ]),
+      h('section', { class: 'card rank-hero-card' }, [
+        h('div', { class: 'row-between' }, [
+          h('div', { class: 'row', style: { gap: '12px' } }, [
+            h('div', { class: 'rank-tier-icon' }, tier.icon),
+            h('div', null, [
+              h('div', { class: 'text-xs text-muted fw-900' }, 'CURRENT RANK TIER'),
+              h('h2', { style: { margin: 0, fontWeight: 900, fontSize: '1.15rem' } }, tier.label + ' League'),
+              h('div', { class: 'text-xs text-muted' }, myRankNum ? 'Global Rank #' + myRankNum + ' of ' + (ui.leaderboardTotal || 1) : (tier.id === 'legend' ? 'Top tier unlocked!' : (tier.nextXp - p.xp) + ' XP to next tier'))
+            ])
+          ]),
+          ui.googleUser
+            ? h('button', { class: 'btn btn-soft', onClick: function () { pushCloudProgress(true); }, disabled: ui.cloudSyncStatus === 'syncing' }, ui.cloudSyncStatus === 'syncing' ? '...' : '☁️ Sync')
+            : h('button', { class: 'btn btn-primary', onClick: function () { navigate('profile'); } }, 'Sign In')
+        ]),
+        h('div', { class: 'bar-track mt-12' }, [
+          h('div', { class: 'bar-fill', style: { width: tierPct + '%', background: 'linear-gradient(90deg, var(--violet), var(--emerald))' } })
+        ]),
+        ui.cloudSyncMessage ? h('div', { class: 'text-xs text-muted mt-8 fw-900' }, ui.cloudSyncMessage) : null
+      ]),
+      h('section', { class: 'card card-stack' }, [
+        h('div', { class: 'row-between' }, [
+          h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '🏆 Global Rank Board'),
+          workerUrl ? h('button', { class: 'btn btn-soft', style: { padding: '6px 12px', fontSize: '0.78rem' }, onClick: fetchLeaderboard }, ui.leaderboardLoading ? '...' : '↻ Refresh') : null
+        ]),
+        !workerUrl
+          ? h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Connect your Cloudflare Worker URL in Settings to see live global learner rankings.')
+          : !ui.leaderboardReady
+          ? h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Cloud rankings need a free Cloudflare KV binding named PARROTY_KV on your Worker.')
+          : ui.leaderboardError
+          ? h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, ui.leaderboardError)
+          : ui.leaderboardLoading && ui.leaderboardEntries.length === 0
+          ? h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Loading rankings...')
+          : ui.leaderboardEntries.length === 0
+          ? h('div', { class: 'text-center' }, [
+              h('p', { class: 'text-xs text-muted' }, 'No ranked learners yet — sign in with Google and sync to take #1!'),
+              (!ui.googleUser && googleCid) ? renderGoogleButtonSlot('gsi-lb-btn') : null
+            ])
+          : h('div', { class: 'leaderboard-list' }, ui.leaderboardEntries.map(function (entry) {
+              const medal = entry.rank === 1 ? '🥇' : entry.rank === 2 ? '🥈' : entry.rank === 3 ? '🥉' : '#' + entry.rank;
+              const isMe = myPubId && entry.id === myPubId;
+              const initial = (entry.name || 'L').charAt(0).toUpperCase();
+              return h('div', { class: 'lb-row' + (isMe ? ' is-me' : '') + (entry.rank <= 3 ? ' top-three' : '') }, [
+                h('div', { class: 'lb-rank' }, medal),
+                entry.picture
+                  ? h('img', { class: 'lb-avatar', src: safeHttpsUrl(entry.picture), alt: entry.name })
+                  : h('div', { class: 'lb-avatar lb-avatar-fallback' }, initial),
+                h('div', { class: 'lb-info' }, [
+                  h('div', { class: 'lb-name' }, entry.name + (isMe ? ' (YOU)' : '')),
+                  h('div', { class: 'lb-meta' }, (entry.tier ? entry.tier.icon + ' ' + entry.tier.label : '') + ' · Lvl ' + (entry.level || 1) + ' · 🔥 ' + (entry.streakDays || 0))
+                ]),
+                h('div', { class: 'lb-xp' }, (entry.xp || 0) + ' XP')
+              ]);
+            })),
+        (!ui.googleUser && googleCid && workerUrl && ui.leaderboardEntries.length > 0) ? h('div', { class: 'text-center mt-8' }, [
+          h('div', { class: 'text-xs text-muted mb-8' }, 'Sign in with Google to save your XP to the cloud & appear on this board'),
+          renderGoogleButtonSlot('gsi-lb-footer-btn')
+        ]) : null
       ]),
       h('section', { class: 'card card-stack' }, [
         h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, 'Skill Breakdown')
@@ -1946,8 +2585,8 @@
         ])
       ]),
       h('section', { class: 'card card-stack' }, [
-        h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '☁️ Live AI Tutor & Google Sign-In'),
-        h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Connect your deployed Cloudflare Worker HTTPS URL to enable free-tier live AI coaching without exposing any API key in GitHub Pages.'),
+        h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '☁️ Live AI Tutor, Cloud Sync & Google Sign-In'),
+        h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Connect your Cloudflare Worker URL for free-tier AI chat, plus a public Google OAuth Web Client ID for Google Sign-In, Cloud Progress Sync & Global Rank Board.'),
         h('div', null, [
           h('label', { class: 'text-sm fw-900', for: 'pf-worker' }, 'Cloudflare Worker URL'),
           h('input', {
@@ -1958,17 +2597,30 @@
             value: p.workerUrl || (window.PARROTY_CONFIG && window.PARROTY_CONFIG.workerUrl) || ''
           })
         ]),
+        h('div', null, [
+          h('label', { class: 'text-sm fw-900', for: 'pf-google-cid' }, 'Google OAuth Web Client ID (public)'),
+          h('input', {
+            id: 'pf-google-cid',
+            class: 'input mt-8',
+            type: 'text',
+            placeholder: '123456789-abc.apps.googleusercontent.com',
+            value: p.googleClientId || (window.PARROTY_CONFIG && window.PARROTY_CONFIG.googleClientId) || ''
+          })
+        ]),
         h('div', { class: 'row' }, [
           h('button', {
             class: 'btn btn-primary',
             style: { flex: 1 },
             onClick: function () {
               const inp = document.getElementById('pf-worker');
+              const gidInp = document.getElementById('pf-google-cid');
               const raw = inp ? inp.value.trim() : '';
+              const gid = gidInp ? gidInp.value.trim() : '';
+              p.googleClientId = gid;
               if (!raw) {
                 p.workerUrl = '';
-                ui.workerTestStatus = 'Cleared — Coach is using Offline Mode.';
-                saveState();
+                ui.workerTestStatus = 'Saved — Coach is using Offline Mode.';
+                saveState(true);
                 render();
                 return;
               }
@@ -1979,10 +2631,11 @@
               }
               p.workerUrl = clean;
               ui.workerTestStatus = 'Saved! Tap Test Connection to verify.';
-              saveState();
+              ui.gsiReady = false;
+              saveState(true);
               render();
             }
-          }, 'Save URL'),
+          }, 'Save Settings'),
           h('button', {
             class: 'btn btn-soft',
             style: { flex: 1 },
@@ -1998,7 +2651,8 @@
                 .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
                 .then(function (res) {
                   if (res.ok && res.d && res.d.ok) {
-                    ui.workerTestStatus = 'Connected! AI key configured: ' + (res.d.configured ? 'Yes' : 'No (add GEMINI_API_KEY secret)') + ' · Google login required: ' + (res.d.authRequired ? 'Yes' : 'No');
+                    ui.leaderboardReady = Boolean(res.d.cloudSyncEnabled);
+                    ui.workerTestStatus = 'Connected! AI key: ' + (res.d.configured ? 'Yes' : 'No') + ' · Google login: ' + (res.d.authRequired ? 'Required' : 'Optional') + ' · Cloud Sync (KV): ' + (res.d.cloudSyncEnabled ? 'Ready' : 'Not bound');
                   } else {
                     ui.workerTestStatus = 'Worker responded with an error.';
                   }
@@ -2014,21 +2668,27 @@
         ui.workerTestStatus ? h('div', { class: 'text-xs', style: { color: 'var(--teal-dark)', fontWeight: 700 } }, ui.workerTestStatus) : null,
         getGoogleClientId()
           ? (ui.googleUser
-              ? h('div', { class: 'toggle-row', style: { borderTop: '1px solid var(--outline)', paddingTop: '12px' } }, [
-                  h('div', { class: 'row', style: { gap: '10px' } }, [
-                    ui.googleUser.picture ? h('img', { src: ui.googleUser.picture, alt: ui.googleUser.name, width: 38, height: 38, style: { borderRadius: '50%' } }) : null,
-                    h('div', null, [
-                      h('strong', null, ui.googleUser.name),
-                      h('div', { class: 'text-xs text-muted' }, ui.googleUser.email)
-                    ])
+              ? h('div', { class: 'card-stack', style: { borderTop: '1px solid var(--outline)', paddingTop: '12px' } }, [
+                  h('div', { class: 'toggle-row', style: { border: 'none', padding: 0 } }, [
+                    h('div', { class: 'row', style: { gap: '10px' } }, [
+                      ui.googleUser.picture ? h('img', { src: ui.googleUser.picture, alt: ui.googleUser.name, width: 38, height: 38, style: { borderRadius: '50%' } }) : null,
+                      h('div', null, [
+                        h('strong', null, ui.googleUser.name),
+                        h('div', { class: 'text-xs text-muted' }, ui.googleUser.email)
+                      ])
+                    ]),
+                    h('button', { class: 'btn btn-soft', onClick: signOutGoogle }, 'Sign Out')
                   ]),
-                  h('button', { class: 'btn btn-soft', onClick: signOutGoogle }, 'Sign Out')
+                  h('div', { class: 'row-between' }, [
+                    h('span', { class: 'text-xs text-muted fw-900' }, ui.cloudSyncMessage || 'Cloud Sync active — auto-saves after lessons.'),
+                    h('button', { class: 'btn btn-primary', style: { padding: '8px 14px', fontSize: '0.8rem' }, disabled: ui.cloudSyncStatus === 'syncing', onClick: function () { pushCloudProgress(true); } }, ui.cloudSyncStatus === 'syncing' ? '...' : 'Sync Now')
+                  ])
                 ])
               : h('div', { style: { borderTop: '1px solid var(--outline)', paddingTop: '12px', textAlign: 'center' } }, [
-                  h('div', { class: 'text-xs text-muted mb-8' }, 'Sign in with Google for authenticated Live AI chat'),
+                  h('div', { class: 'text-xs text-muted mb-8' }, 'Sign in with Google to save progress in the cloud & join the Global Rank Board'),
                   renderGoogleButtonSlot('gsi-profile-btn')
                 ]))
-          : h('div', { class: 'text-xs text-muted' }, 'Optional Google Sign-In: set your public OAuth Web Client ID in public/config.js.')
+          : h('div', { class: 'text-xs text-muted' }, 'To enable Google Sign-In, paste your public Google OAuth Web Client ID above (or in public/config.js).')
       ]),
       h('section', { class: 'card card-stack' }, [
         h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '💾 Backup & Restore'),
