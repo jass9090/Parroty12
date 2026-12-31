@@ -1,0 +1,15 @@
+name = "parroty-ai-worker"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Replace with your exact GitHub Pages origin (NO trailing slash, NO path):
+ALLOWED_ORIGINS = "https://YOUR_USERNAME.github.io"
+# Optional: paste your Google OAuth 2.0 Web Client ID to require Google Sign-In on /api/chat:
+GOOGLE_CLIENT_ID = ""
+# Optional model override (default is gemini-2.5-flash):
+GEMINI_MODEL = "gemini-2.5-flash"
+
+# DO NOT put GEMINI_API_KEY in this file!
+# Store it safely as a Cloudflare Secret:
+#   npx wrangler secret put GEMINI_API_KEY

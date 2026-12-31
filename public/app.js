@@ -85,6 +85,7 @@
         soundEffectsEnabled: true,
         speechRate: 0.9,
         theme: 'light',
+        workerUrl: '',
         completedMissionIds: [],
         completedStoryIds: [],
         unlockedBadgeIds: []
@@ -152,6 +153,12 @@
     speakScore: null,
     coachTopicId: 'daily_chat',
     coachMessages: [],
+    coachSending: false,
+    googleIdToken: '', // strictly in-memory only, never persisted to localStorage
+    googleUser: null,  // { name, email, picture }
+    gsiReady: false,
+    gsiLoading: false,
+    workerTestStatus: '',
     gardenTab: 'due', // 'due' | 'all' | 'bank'
     gardenReveal: false,
     activeStory: null,
@@ -161,6 +168,135 @@
     installPrompt: null,
     endlessCache: {} // key -> lessons array
   };
+
+  function sanitizeWorkerUrl(raw) {
+    const val = String(raw || '').trim().replace(/\/+$/, '');
+    if (!val) return '';
+    try {
+      const parsed = new URL(val);
+      const isHttps = parsed.protocol === 'https:';
+      const isLocal = parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (!isHttps && !isLocal) return '';
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function getActiveWorkerUrl() {
+    const cfg = window.PARROTY_CONFIG || {};
+    return sanitizeWorkerUrl(state.profile.workerUrl) || sanitizeWorkerUrl(cfg.workerUrl);
+  }
+
+  function getGoogleClientId() {
+    const cfg = window.PARROTY_CONFIG || {};
+    return String(cfg.googleClientId || '').trim();
+  }
+
+  function decodeGooglePayload(jwt) {
+    try {
+      const parts = String(jwt || '').split('.');
+      if (parts.length !== 3) return null;
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '==='.slice((b64.length + 3) % 4);
+      const json = decodeURIComponent(atob(padded).split('').map(function (c) {
+        return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2);
+      }).join(''));
+      return JSON.parse(json);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function safeHttpsUrl(raw) {
+    try {
+      const u = new URL(String(raw || ''));
+      return u.protocol === 'https:' ? u.href : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function ensureGoogleSignIn(onReady) {
+    const cid = getGoogleClientId();
+    if (!cid) return;
+    if (ui.gsiReady && window.google && window.google.accounts && window.google.accounts.id) {
+      if (onReady) onReady();
+      return;
+    }
+    if (ui.gsiLoading) return;
+    ui.gsiLoading = true;
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.defer = true;
+    s.onload = function () {
+      ui.gsiLoading = false;
+      try {
+        window.google.accounts.id.initialize({
+          client_id: cid,
+          callback: function (resp) {
+            if (!resp || !resp.credential) return;
+            ui.googleIdToken = resp.credential;
+            const claims = decodeGooglePayload(resp.credential);
+            if (claims) {
+              ui.googleUser = {
+                name: typeof claims.name === 'string' ? claims.name : 'Learner',
+                email: typeof claims.email === 'string' ? claims.email : '',
+                picture: safeHttpsUrl(claims.picture)
+              };
+              if (!state.profile.displayName || state.profile.displayName === 'Learner') {
+                state.profile.displayName = ui.googleUser.name.split(' ')[0];
+                saveState();
+              }
+            }
+            toast('Signed in with Google!');
+            render();
+          }
+        });
+        ui.gsiReady = true;
+        if (onReady) onReady();
+        else render();
+      } catch (_) {
+        ui.gsiReady = false;
+      }
+    };
+    s.onerror = function () {
+      ui.gsiLoading = false;
+      toast('Could not load Google Sign-In (check internet connection).');
+    };
+    document.head.appendChild(s);
+  }
+
+  function signOutGoogle() {
+    ui.googleIdToken = '';
+    ui.googleUser = null;
+    try {
+      if (window.google && window.google.accounts && window.google.accounts.id) {
+        window.google.accounts.id.disableAutoSelect();
+      }
+    } catch (_) {}
+    toast('Signed out.');
+    render();
+  }
+
+  function renderGoogleButtonSlot(containerId) {
+    const cid = getGoogleClientId();
+    if (!cid || ui.googleUser) return null;
+    const slot = h('div', { id: containerId, style: { minHeight: '44px', display: 'flex', justifyContent: 'center' } });
+    setTimeout(function () {
+      const node = document.getElementById(containerId);
+      if (!node || !cid) return;
+      ensureGoogleSignIn(function () {
+        const target = document.getElementById(containerId);
+        if (!target || target.childNodes.length > 0) return;
+        try {
+          window.google.accounts.id.renderButton(target, { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with' });
+        } catch (_) {}
+      });
+    }, 30);
+    return slot;
+  }
 
   function applyTheme() {
     const t = state.profile.theme || 'light';
@@ -1282,23 +1418,90 @@
     ]);
   }
 
-  // --- Screen 6: Offline Coach (Transparent Rule-Based Guide) ---
+  // --- Screen 6: Parroty Coach (Live Cloudflare Worker AI or Honest Offline Mode) ---
   function renderCoach() {
     const lang = D.getLanguage(state.profile.supportLanguage);
     const topic = D.COACH_TOPICS.find(function (t) { return t.id === ui.coachTopicId; }) || D.COACH_TOPICS[0];
+    const workerUrl = getActiveWorkerUrl();
+    const googleCid = getGoogleClientId();
+    const useLiveAi = Boolean(workerUrl) && navigator.onLine;
+    const needsSignIn = useLiveAi && Boolean(googleCid) && !ui.googleIdToken;
 
-    function sendMsg(raw) {
-      const text = String(raw || '').trim();
-      if (!text) return;
-      ui.coachMessages.push({ sender: 'user', text: text });
-      const reply = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
-      ui.coachMessages.push({ sender: 'tutor', text: reply });
-      awardXp(5, 'writing', null);
-      render();
+    function scrollCoachBottom() {
       setTimeout(function () {
         const box = document.querySelector('.chat-box');
         if (box) box.scrollTop = box.scrollHeight;
       }, 20);
+    }
+
+    function sendMsg(raw) {
+      const text = String(raw || '').trim();
+      if (!text || ui.coachSending) return;
+      ui.coachMessages.push({ sender: 'user', text: text });
+
+      if (!useLiveAi) {
+        const reply = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
+        ui.coachMessages.push({ sender: 'tutor', text: reply });
+        awardXp(5, 'writing', null);
+        render();
+        scrollCoachBottom();
+        return;
+      }
+
+      if (needsSignIn) {
+        ui.coachMessages.push({ sender: 'tutor', text: 'Please sign in with Google below to unlock the live AI tutor, or turn off Worker URL in Settings for offline rule-based practice.' });
+        render();
+        scrollCoachBottom();
+        return;
+      }
+
+      const history = ui.coachMessages
+        .slice(0, -1)
+        .slice(-8)
+        .map(function (m) { return { role: m.sender === 'user' ? 'user' : 'assistant', text: String(m.text).slice(0, 600) }; });
+
+      ui.coachSending = true;
+      render();
+      scrollCoachBottom();
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (ui.googleIdToken) {
+        headers['Authorization'] = 'Bearer ' + ui.googleIdToken;
+      }
+
+      fetch(workerUrl + '/api/chat', {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify({
+          message: text.slice(0, 1000),
+          topic: ui.coachTopicId,
+          level: state.profile.level,
+          supportLanguage: state.profile.supportLanguage,
+          history: history
+        })
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (!resp.ok || !data.reply) {
+            if (resp.status === 401) {
+              ui.googleIdToken = '';
+              ui.googleUser = null;
+            }
+            const errMsg = data && typeof data.error === 'string' ? data.error : 'AI tutor is unreachable right now.';
+            const fallback = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
+            ui.coachMessages.push({ sender: 'tutor', text: '⚠️ ' + errMsg + '\n\n(Offline Coach Tip)\n' + fallback });
+          } else {
+            ui.coachMessages.push({ sender: 'tutor', text: data.reply });
+            awardXp(8, 'writing', null);
+          }
+        });
+      }).catch(function () {
+        const fallback = D.analyzeCoachMessage(text, ui.coachTopicId, state.profile.supportLanguage);
+        ui.coachMessages.push({ sender: 'tutor', text: '⚠️ Could not reach your Cloudflare Worker.\n\n(Offline Coach Tip)\n' + fallback });
+      }).finally(function () {
+        ui.coachSending = false;
+        render();
+        scrollCoachBottom();
+      });
     }
 
     return h('div', { class: 'card-stack' }, [
@@ -1306,11 +1509,15 @@
         h('div', { class: 'page-header-top' }, [
           h('div', null, [
             h('h1', null, '💬 Parroty Coach'),
-            h('p', null, 'Prepared Offline Mode · Rule-based grammar tips (no API key / no live AI)')
+            h('p', null, useLiveAi ? 'Live AI Tutor · Connected via Cloudflare Worker' : 'Prepared Offline Mode · Rule-based tips (configure Worker in Settings for live AI)')
           ]),
           h('button', { class: 'lang-pill-btn', onClick: openLanguagePicker }, '🌐 ' + lang.code)
         ])
       ]),
+      needsSignIn ? h('div', { class: 'card text-center' }, [
+        h('div', { class: 'text-sm fw-900 mb-8' }, 'Sign in with Google to chat with the Live AI Tutor'),
+        renderGoogleButtonSlot('gsi-coach-btn')
+      ]) : null,
       h('div', { class: 'chip-row' }, D.COACH_TOPICS.map(function (t) {
         return h('button', {
           class: 'filter-chip' + (t.id === ui.coachTopicId ? ' active' : ''),
@@ -1320,9 +1527,9 @@
       h('section', { class: 'card' }, [
         h('div', { class: 'chat-box' }, ui.coachMessages.map(function (m) {
           return h('div', { class: 'chat-msg ' + m.sender }, m.text);
-        })),
+        }).concat(ui.coachSending ? [h('div', { class: 'chat-msg tutor', style: { opacity: '0.75' } }, 'Thinking...')] : [])),
         h('div', { class: 'chip-row mt-12' }, topic.replies.map(function (qr) {
-          return h('button', { class: 'filter-chip', onClick: function () { sendMsg(qr); } }, qr);
+          return h('button', { class: 'filter-chip', disabled: ui.coachSending, onClick: function () { sendMsg(qr); } }, qr);
         })),
         h('form', {
           class: 'chat-composer',
@@ -1332,8 +1539,8 @@
             if (inp) { sendMsg(inp.value); inp.value = ''; }
           }
         }, [
-          h('input', { class: 'input', type: 'text', placeholder: lang.input, 'aria-label': 'Practice message' }),
-          h('button', { class: 'btn btn-primary', type: 'submit' }, 'Send')
+          h('input', { class: 'input', type: 'text', placeholder: lang.input, disabled: ui.coachSending, 'aria-label': 'Practice message' }),
+          h('button', { class: 'btn btn-primary', type: 'submit', disabled: ui.coachSending }, ui.coachSending ? '...' : 'Send')
         ])
       ])
     ]);
@@ -1737,6 +1944,91 @@
             onInput: function (e) { p.speechRate = parseFloat(e.target.value); saveState(); render(); }
           })
         ])
+      ]),
+      h('section', { class: 'card card-stack' }, [
+        h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '☁️ Live AI Tutor & Google Sign-In'),
+        h('p', { class: 'text-xs text-muted', style: { margin: 0 } }, 'Connect your deployed Cloudflare Worker HTTPS URL to enable free-tier live AI coaching without exposing any API key in GitHub Pages.'),
+        h('div', null, [
+          h('label', { class: 'text-sm fw-900', for: 'pf-worker' }, 'Cloudflare Worker URL'),
+          h('input', {
+            id: 'pf-worker',
+            class: 'input mt-8',
+            type: 'url',
+            placeholder: 'https://parroty-ai-worker.yourname.workers.dev',
+            value: p.workerUrl || (window.PARROTY_CONFIG && window.PARROTY_CONFIG.workerUrl) || ''
+          })
+        ]),
+        h('div', { class: 'row' }, [
+          h('button', {
+            class: 'btn btn-primary',
+            style: { flex: 1 },
+            onClick: function () {
+              const inp = document.getElementById('pf-worker');
+              const raw = inp ? inp.value.trim() : '';
+              if (!raw) {
+                p.workerUrl = '';
+                ui.workerTestStatus = 'Cleared — Coach is using Offline Mode.';
+                saveState();
+                render();
+                return;
+              }
+              const clean = sanitizeWorkerUrl(raw);
+              if (!clean) {
+                toast('Please enter a valid https:// Worker URL.');
+                return;
+              }
+              p.workerUrl = clean;
+              ui.workerTestStatus = 'Saved! Tap Test Connection to verify.';
+              saveState();
+              render();
+            }
+          }, 'Save URL'),
+          h('button', {
+            class: 'btn btn-soft',
+            style: { flex: 1 },
+            onClick: function () {
+              const target = getActiveWorkerUrl();
+              if (!target) {
+                toast('Enter and save a Worker URL first.');
+                return;
+              }
+              ui.workerTestStatus = 'Testing...';
+              render();
+              fetch(target + '/api/health')
+                .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+                .then(function (res) {
+                  if (res.ok && res.d && res.d.ok) {
+                    ui.workerTestStatus = 'Connected! AI key configured: ' + (res.d.configured ? 'Yes' : 'No (add GEMINI_API_KEY secret)') + ' · Google login required: ' + (res.d.authRequired ? 'Yes' : 'No');
+                  } else {
+                    ui.workerTestStatus = 'Worker responded with an error.';
+                  }
+                  render();
+                })
+                .catch(function () {
+                  ui.workerTestStatus = 'Could not reach Worker — check URL and ALLOWED_ORIGINS.';
+                  render();
+                });
+            }
+          }, 'Test Connection')
+        ]),
+        ui.workerTestStatus ? h('div', { class: 'text-xs', style: { color: 'var(--teal-dark)', fontWeight: 700 } }, ui.workerTestStatus) : null,
+        getGoogleClientId()
+          ? (ui.googleUser
+              ? h('div', { class: 'toggle-row', style: { borderTop: '1px solid var(--outline)', paddingTop: '12px' } }, [
+                  h('div', { class: 'row', style: { gap: '10px' } }, [
+                    ui.googleUser.picture ? h('img', { src: ui.googleUser.picture, alt: ui.googleUser.name, width: 38, height: 38, style: { borderRadius: '50%' } }) : null,
+                    h('div', null, [
+                      h('strong', null, ui.googleUser.name),
+                      h('div', { class: 'text-xs text-muted' }, ui.googleUser.email)
+                    ])
+                  ]),
+                  h('button', { class: 'btn btn-soft', onClick: signOutGoogle }, 'Sign Out')
+                ])
+              : h('div', { style: { borderTop: '1px solid var(--outline)', paddingTop: '12px', textAlign: 'center' } }, [
+                  h('div', { class: 'text-xs text-muted mb-8' }, 'Sign in with Google for authenticated Live AI chat'),
+                  renderGoogleButtonSlot('gsi-profile-btn')
+                ]))
+          : h('div', { class: 'text-xs text-muted' }, 'Optional Google Sign-In: set your public OAuth Web Client ID in public/config.js.')
       ]),
       h('section', { class: 'card card-stack' }, [
         h('h2', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 900 } }, '💾 Backup & Restore'),
